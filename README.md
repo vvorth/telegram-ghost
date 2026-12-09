@@ -10,7 +10,8 @@ reads the chats you choose, and alerts you when something matters, loudly enough
 
 ## Features
 
-- Rules per chat or channel: keywords, regex, specific senders, "mentions me", active hours (`22:00-08:00`), cooldowns
+- Rules per chat or channel: keywords, regex, specific senders, forum topics, exclusions (words, regex, senders,
+  topics), "mentions me", active hours (`22:00-08:00`), cooldowns
 - Two alert levels: `notify` (normal push) and `wake` (urgent: overrides DND, repeats, or places phone calls)
 - Notifiers: **Pushover** (default; emergency priority), **ntfy**, **Telegram bot**, **Twilio** voice calls
 - Reliability:
@@ -38,6 +39,7 @@ reads the chats you choose, and alerts you when something matters, loudly enough
    ```bash
    docker compose run --rm ghost login
    docker compose run --rm ghost list-chats      # copy ids/usernames into config.yaml
+   docker compose run --rm ghost list-topics -1001234567890   # topic ids/titles of a forum group
    docker compose run --rm ghost check-config
    docker compose run --rm ghost test-alert --level wake
    ```
@@ -80,14 +82,20 @@ rules:
     match:
       keywords: ["CRITICAL"]     # case-insensitive; any keyword OR the regex
       regex: '\bP[01]\b'
+      exclude_keywords: ["resolved"]  # any of these vetoes the message (also: exclude_regex)
       from_users: ["@alice"]     # optional sender filter
+      exclude_users: ["@noisy_bot"]
+      topics: ["Incidents", 42]  # forum groups: only these topics (title or id; also: exclude_topics)
       mentions_me: false
     active_hours: "22:00-08:00"  # optional, in settings.timezone
     cooldown: 300
     notifiers: [pushover, twilio]  # default: all configured
 ```
 
-Conditions are ANDed. A rule without text conditions matches every message. To combine rules with OR, add more rules.
+Conditions are ANDed. A rule without conditions matches **every** message in its chats, which in a forum group
+means every topic. To watch a single topic of a group with topics, set `match.topics`; `ghost list-topics <chat>`
+prints the ids and titles, and the id is also the number after the group in a topic link (`t.me/c/<group>/<topic>`).
+To combine rules with OR, add more rules.
 
 ## Waking up through Android Do Not Disturb
 
@@ -174,7 +182,7 @@ Re-test after Android or app updates: OEM updates are known to reset these permi
 
 ```
 src/ghost/
-  __main__.py   CLI: run, login, list-chats, test-alert, check-config
+  __main__.py   CLI: run, login, list-chats, list-topics, test-alert, check-config
   app.py        Telethon client, handlers, poller, heartbeat, Saved Messages commands
   rules.py      pure matching / dedupe / cooldown engine (unit-tested)
   notifiers.py  ntfy, Pushover, Telegram bot, Twilio + retrying dispatcher

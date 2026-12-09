@@ -16,7 +16,7 @@ import httpx
 from telethon import TelegramClient, events, functions, utils
 from telethon.errors import FloodWaitError
 from telethon.tl.custom import Message
-from telethon.tl.types import Channel
+from telethon.tl.types import Channel, ForumTopic
 
 from . import __version__
 from .config import Config, RuleConfig, TelegramCreds
@@ -52,6 +52,33 @@ def message_link(chat: object, msg_id: int) -> str | None:
     return None
 
 
+def topic_of(msg: Message) -> int:
+    """Forum topic id of a message in a forum group. Topic ids are the id of the topic's
+    first message; the General topic is 1 and its messages carry no topic marker."""
+    r = msg.reply_to
+    if r is not None and getattr(r, "forum_topic", False):
+        return r.reply_to_top_id or r.reply_to_msg_id
+    return 1
+
+
+async def fetch_forum_topics(client: TelegramClient, chat: object) -> dict[int, str]:
+    """All topics of a forum group: topic id -> title."""
+    out: dict[int, str] = {1: "General"}
+    offset_date, offset_id, offset_topic = None, 0, 0
+    for _ in range(50):  # at most 5000 topics
+        res = await client(functions.messages.GetForumTopicsRequest(
+            peer=chat, offset_date=offset_date, offset_id=offset_id, offset_topic=offset_topic, limit=100))
+        topics = [t for t in res.topics if isinstance(t, ForumTopic)]
+        for t in topics:
+            out[t.id] = t.title
+        if len(res.topics) < 100 or not topics:
+            break
+        last = topics[-1]
+        top = next((m for m in res.messages if m.id == last.top_message), None)
+        offset_date, offset_id, offset_topic = (top.date if top else last.date), last.top_message, last.id
+    return out
+
+
 class Ghost:
     def __init__(self, cfg: Config, creds: TelegramCreds) -> None:
         self.cfg = cfg
@@ -62,6 +89,7 @@ class Ghost:
         self.engine = Engine([], self.tz, cfg.settings.max_message_age)
         self.watched: set[int] = set()
         self.cursors: dict[int, int] = {}
+        self.forums: dict[int, dict[int, str]] = {}  # forum chat id -> {topic id: title}
         self.started = datetime.now(UTC)
         self.alerts_sent = 0
         self.last_alert: str | None = None
@@ -120,10 +148,52 @@ class Ghost:
         except Exception as e:
             raise SystemExit(f"cannot resolve {ref!r}: {e}. Use `ghost list-chats` to find ids.") from e
 
+    async def _load_forum(self, chat_id: int) -> None:
+        if chat_id in self.forums:
+            return
+        entity = await self.client.get_entity(chat_id)
+        if not (isinstance(entity, Channel) and entity.forum):
+            return
+        try:
+            self.forums[chat_id] = await fetch_forum_topics(self.client, entity)
+        except Exception as e:  # noqa: BLE001
+            log.warning("cannot list topics of %s (topic names won't resolve): %s", chat_id, e)
+            self.forums[chat_id] = {1: "General"}
+
+    def _topic_keys(self, rule: RuleConfig, chats: frozenset[int], refs: list[int | str]) -> frozenset[tuple[int, int]]:
+        keys: set[tuple[int, int]] = set()
+        forum_chats = [c for c in chats if c in self.forums]
+        if refs and not forum_chats:
+            log.warning("rule %r filters by topic, but none of its chats is a forum group; ignoring topics", rule.name)
+        for ref in refs:
+            found = False
+            for c in forum_chats:
+                if isinstance(ref, int):
+                    tid: int | None = ref
+                elif ref.strip().casefold() == "general":
+                    tid = 1
+                else:
+                    tid = next((i for i, t in self.forums[c].items() if t.casefold() == ref.strip().casefold()), None)
+                if tid is not None:
+                    keys.add((c, tid))
+                    found = True
+            if forum_chats and not found:
+                raise SystemExit(f"rule {rule.name!r}: no topic {ref!r} in its chats. Use `ghost list-topics <chat>`.")
+        return frozenset(keys)
+
     async def _compile(self, rule: RuleConfig) -> CompiledRule:
+        m = rule.match
         chats = frozenset([await self._resolve(c) for c in rule.chats])
-        users = frozenset([await self._resolve(u) for u in rule.match.from_users])
-        return CompiledRule(rule, chats, users)
+        for c in chats:
+            await self._load_forum(c)
+        return CompiledRule(
+            rule,
+            chats,
+            user_ids=frozenset([await self._resolve(u) for u in m.from_users]),
+            exclude_user_ids=frozenset([await self._resolve(u) for u in m.exclude_users]),
+            topics=self._topic_keys(rule, chats, m.topics),
+            exclude_topics=self._topic_keys(rule, chats, m.exclude_topics),
+        )
 
     async def _init_cursors(self) -> None:
         for chat_id in self.watched:
@@ -151,6 +221,7 @@ class Ghost:
             outgoing=bool(msg.out),
             mentioned=bool(msg.mentioned),
             grouped_id=msg.grouped_id,
+            topic_id=topic_of(msg) if chat_id in self.forums else None,
         )
         fired = self.engine.evaluate(view, datetime.now(UTC))
         if not fired:
@@ -166,10 +237,15 @@ class Ghost:
 
     def _make_alert(self, rule: CompiledRule, msg: Message, chat: object, sender: object) -> Alert:
         chat_name = utils.get_display_name(chat) if chat else str(msg.chat_id)
+        where = chat_name
+        topics = self.forums.get(msg.chat_id)
+        if topics is not None:
+            tid = topic_of(msg)
+            where += f" › {topics.get(tid, f'topic {tid}')}"
         sender_name = utils.get_display_name(sender) if sender else ""
         text = msg.raw_text or ("[media]" if msg.media else "[no text]")
         body = f"{sender_name}: {text}" if sender_name and sender_name != chat_name else text
-        return Alert(title=f"{rule.name} · {chat_name}", body=body, level=rule.cfg.level, url=message_link(chat, msg.id))
+        return Alert(title=f"{rule.name} · {where}", body=body, level=rule.cfg.level, url=message_link(chat, msg.id))
 
     # ---------------------------------------------------------------- background loops
 
@@ -246,6 +322,7 @@ class Ghost:
         if cmd == "rules":
             return "\n".join(
                 f"• {r.name}: {r.cfg.level}, {len(r.chat_ids)} chat(s)"
+                + (f", {len(r.topics)} topic(s)" if r.topics else "")
                 + (f", {r.cfg.active_hours}" if r.cfg.active_hours else "")
                 + (f", cooldown {r.cfg.cooldown}s" if r.cfg.cooldown else "")
                 for r in self.engine.rules

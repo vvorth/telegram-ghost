@@ -31,6 +31,7 @@ class MessageView:
     outgoing: bool = False
     mentioned: bool = False
     grouped_id: int | None = None
+    topic_id: int | None = None  # forum topic (1 = General); None outside forum groups
 
 
 @dataclass
@@ -38,6 +39,9 @@ class CompiledRule:
     cfg: RuleConfig
     chat_ids: frozenset[int]
     user_ids: frozenset[int] = frozenset()
+    exclude_user_ids: frozenset[int] = frozenset()
+    topics: frozenset[tuple[int, int]] = frozenset()  # (chat_id, topic_id)
+    exclude_topics: frozenset[tuple[int, int]] = frozenset()
     last_fired: datetime | None = None
     fired_groups: OrderedDict[tuple[int, int], None] = field(default_factory=OrderedDict)
 
@@ -45,6 +49,8 @@ class CompiledRule:
         m = self.cfg.match
         self._keywords = [k.casefold() for k in m.keywords]
         self._regex = re.compile(m.regex, re.IGNORECASE | re.DOTALL) if m.regex else None
+        self._exclude_keywords = [k.casefold() for k in m.exclude_keywords]
+        self._exclude_regex = re.compile(m.exclude_regex, re.IGNORECASE | re.DOTALL) if m.exclude_regex else None
         self._hours = ActiveHours.parse(self.cfg.active_hours) if self.cfg.active_hours else None
 
     @property
@@ -59,10 +65,20 @@ class CompiledRule:
             return False
         if self.user_ids and msg.sender_id not in self.user_ids:
             return False
+        if msg.sender_id in self.exclude_user_ids:
+            return False
+        if msg.topic_id is not None:  # topic filters only apply inside forum groups
+            key = (msg.chat_id, msg.topic_id)
+            if key in self.exclude_topics or (self.topics and key not in self.topics):
+                return False
         if m.mentions_me and not msg.mentioned:
             return False
+        folded = msg.text.casefold()
+        if any(k in folded for k in self._exclude_keywords):
+            return False
+        if self._exclude_regex and self._exclude_regex.search(msg.text):
+            return False
         if self._keywords or self._regex:
-            folded = msg.text.casefold()
             hit = any(k in folded for k in self._keywords) or bool(self._regex and self._regex.search(msg.text))
             if not hit:
                 return False

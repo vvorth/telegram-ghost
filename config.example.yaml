@@ -14,9 +14,10 @@ notifiers:
   pushover:
     app_token: ${PUSHOVER_APP_TOKEN}
     user_key: ${PUSHOVER_USER_KEY}
-    retry: 30               # wake = emergency priority: re-alerts every 30s (minimum)...
+    retry: 30               # wake = emergency priority: re-alerts every 30s (minimum, default)...
     expire: 1800            # ...for up to 30 min, until you tap Acknowledge in the app
-    wake_sound: persistent  # long sound for wake alerts (also: alien, echo, updown, siren)
+    wake_sound: persistent  # long sound for wake alerts (default; also: alien, echo, updown, siren,
+                            # or the name of a custom sound uploaded at pushover.net/sounds)
     # wake_priority: 2      # 2 = emergency (repeats, can use the alarm stream)
     # notify_priority: 0
     # sound: pushover       # sound for notify alerts (default: the one set in the app)
@@ -40,9 +41,11 @@ notifiers:
   #   gap_seconds: 30
 
 # Each rule: chats to watch, optional match conditions, and what to do.
-# chats / from_users accept @username, t.me links, or numeric ids (see `ghost list-chats`).
+# chats / from_users / exclude_users accept @username, t.me links, or numeric ids (see `ghost list-chats`).
+# topics / exclude_topics (forum groups only) accept topic ids or titles (see `ghost list-topics <chat>`).
 # Match conditions are ANDed; within the text conditions any keyword OR the regex is enough.
-# No text conditions = every message matches. Use several rules for OR logic.
+# exclude_* conditions veto a message even if everything else matches.
+# No conditions = every message in the chat matches. Use several rules for OR logic.
 rules:
   - name: prod-alerts
     chats: ["@my_alerts_channel"]
@@ -58,6 +61,18 @@ rules:
     match:
       mentions_me: true
     active_hours: "22:00-08:00"
+
+  - name: oncall-topic
+    chats: [-1001111111111]     # a forum group (a group with topics)
+    level: wake
+    match:
+      topics: ["Incidents", 42] # only these topics; "General" is the default topic
+      from_users: ["@pagerduty_bot", "@alice"]
+      keywords: ["firing", "down"]
+      exclude_keywords: ["resolved", "test"]
+      # exclude_regex: '\[staging\]'
+      # exclude_users: ["@noisy_bot"]
+      # exclude_topics: ["Off-topic"]
 
   - name: boss-in-team-chat
     chats: [-1009876543210]

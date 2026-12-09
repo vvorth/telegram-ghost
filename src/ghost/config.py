@@ -79,10 +79,10 @@ class PushoverConfig(_Strict):
     user_key: str
     wake_priority: int = Field(2, ge=-2, le=2)
     notify_priority: int = Field(0, ge=-2, le=2)
-    retry: int = Field(60, ge=30)  # emergency: re-alert every N seconds until acknowledged...
+    retry: int = Field(30, ge=30)  # emergency: re-alert every N seconds until acknowledged...
     expire: int = Field(1800, le=10800)  # ...for at most N seconds
     sound: str | None = None  # None = the sound chosen in the app
-    wake_sound: str | None = None  # sound for level=wake; a long one (persistent, alien, echo, updown) wakes better
+    wake_sound: str | None = "persistent"  # sound for level=wake; a long one (persistent, alien, echo, updown) wakes better
     device: str | None = None
 
 
@@ -114,11 +114,16 @@ class NotifiersConfig(_Strict):
 class MatchConfig(_Strict):
     keywords: list[str] = []  # case-insensitive substrings; any one is enough
     regex: str | None = None  # case-insensitive; matching keywords OR regex is enough
+    exclude_keywords: list[str] = []  # case-insensitive substrings; any one vetoes the message
+    exclude_regex: str | None = None  # a match vetoes the message
     from_users: list[ChatRef] = []  # restrict to these senders
+    exclude_users: list[ChatRef] = []  # ignore these senders (e.g. noisy bots)
+    topics: list[ChatRef] = []  # forum groups: only these topics (id or title; "General" = 1)
+    exclude_topics: list[ChatRef] = []  # forum groups: ignore these topics
     mentions_me: bool = False  # only messages that mention/reply to you
     include_outgoing: bool = False
 
-    @field_validator("regex")
+    @field_validator("regex", "exclude_regex")
     @classmethod
     def _valid_regex(cls, v: str | None) -> str | None:
         if v is not None:

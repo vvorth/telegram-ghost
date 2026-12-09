@@ -40,4 +40,4 @@ def test_unknown_keys_rejected():
 def test_example_config_loads():
     cfg = load_config("config.example.yaml", {"PUSHOVER_APP_TOKEN": "a", "PUSHOVER_USER_KEY": "u"})
     assert cfg.notifiers.enabled() == ["pushover"]
-    assert [r.name for r in cfg.rules] == ["prod-alerts", "mentioned-at-night", "boss-in-team-chat"]
+    assert [r.name for r in cfg.rules] == ["prod-alerts", "mentioned-at-night", "oncall-topic", "boss-in-team-chat"]

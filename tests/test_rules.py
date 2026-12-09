@@ -12,8 +12,10 @@ def msg(text="hello", chat=100, mid=1, sender=7, **kw):
     return MessageView(chat_id=chat, msg_id=mid, text=text, sender_id=sender, date=kw.pop("date", NOW), **kw)
 
 
-def rule(chats=(100,), users=(), **cfg):
-    return CompiledRule(RuleConfig(name=cfg.pop("name", "r"), chats=list(chats), **cfg), frozenset(chats), frozenset(users))
+def rule(chats=(100,), users=(), **kw):
+    compiled = {k: frozenset(kw.pop(k)) for k in ("exclude_user_ids", "topics", "exclude_topics") if k in kw}
+    return CompiledRule(RuleConfig(name=kw.pop("name", "r"), chats=list(chats), **kw),
+                        frozenset(chats), frozenset(users), **compiled)
 
 
 def engine(*rules, max_age=900):
@@ -48,6 +50,27 @@ def test_from_users_and_mentions():
     assert not rule(users=(7,)).matches(msg(sender=8))
     assert not rule(match={"mentions_me": True}).matches(msg())
     assert rule(match={"mentions_me": True}).matches(msg(mentioned=True))
+
+
+def test_exclude_content_and_senders():
+    r = rule(match={"keywords": ["down"], "exclude_keywords": ["Resolved"], "exclude_regex": r"\[staging\]"},
+             exclude_user_ids=[9])
+    assert r.matches(msg("api is down"))
+    assert not r.matches(msg("api is down - RESOLVED"))
+    assert not r.matches(msg("[staging] api is down"))
+    assert not r.matches(msg("api is down", sender=9))
+    assert not rule(match={"exclude_keywords": ["bot"]}).matches(msg("hi bot"))  # works without keywords too
+
+
+def test_topics():
+    r = rule(topics=[(100, 42)])
+    assert r.matches(msg(topic_id=42))
+    assert not r.matches(msg(topic_id=1))  # General
+    assert not r.matches(msg(topic_id=43))
+    assert r.matches(msg(topic_id=None))  # not a forum chat: topic filters don't apply
+    ex = rule(exclude_topics=[(100, 7)])
+    assert ex.matches(msg(topic_id=1)) and not ex.matches(msg(topic_id=7))
+    assert not rule(chats=(100, 200), topics=[(100, 42)]).matches(msg(chat=200, topic_id=42))
 
 
 def test_dedupe_between_stream_and_poller():

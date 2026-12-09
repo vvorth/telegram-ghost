@@ -32,7 +32,7 @@ def test_ntfy_and_pushover_wake_payloads():
     assert seen["ntfy.sh"].headers["authorization"] == "Bearer tk"
 
     po = parse_qs(seen["api.pushover.net"].content.decode())
-    assert po["priority"] == ["2"] and po["retry"] == ["60"] and po["expire"] == ["1800"]
+    assert po["priority"] == ["2"] and po["retry"] == ["30"] and po["expire"] == ["1800"]
     assert po["sound"] == ["persistent"]
 
     run_with(handler, cfg, Alert("title", "body", "notify"))

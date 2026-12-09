@@ -1,4 +1,4 @@
-"""CLI entry point: ghost {run,login,list-chats,test-alert,check-config}."""
+"""CLI entry point: ghost {run,login,list-chats,list-topics,test-alert,check-config}."""
 
 from __future__ import annotations
 
@@ -66,6 +66,29 @@ async def cmd_list_chats(args: argparse.Namespace) -> int:
     return 0
 
 
+async def cmd_list_topics(args: argparse.Namespace) -> int:
+    from .app import fetch_forum_topics, make_client
+
+    client = make_client(TelegramCreds.from_env())
+    await client.connect()
+    if not await client.is_user_authorized():
+        print("not logged in; run `ghost login` first", file=sys.stderr)
+        return 2
+    await client.get_dialogs()  # warm the entity cache so numeric ids resolve
+    try:
+        ref = int(args.chat) if args.chat.lstrip("-").isdigit() else args.chat
+        entity = await client.get_entity(ref)
+        if not (isinstance(entity, Channel) and entity.forum):
+            print(f"{utils.get_display_name(entity)} is not a forum group (it has no topics)", file=sys.stderr)
+            return 1
+        print(f"{'TOPIC ID':>10}  TITLE")
+        for tid, title in sorted((await fetch_forum_topics(client, entity)).items()):
+            print(f"{tid:>10}  {title}")
+    finally:
+        await client.disconnect()
+    return 0
+
+
 async def cmd_test_alert(args: argparse.Namespace) -> int:
     cfg = load_config(_config_path(args))
     async with httpx.AsyncClient(timeout=20) as http:
@@ -95,6 +118,8 @@ def main() -> None:
     sub.add_parser("login", help="interactive login; creates the session file")
     lc = sub.add_parser("list-chats", help="list your dialogs with their ids")
     lc.add_argument("--limit", type=int, default=None)
+    lt = sub.add_parser("list-topics", help="list the topics of a forum group (for match.topics)")
+    lt.add_argument("chat", help="@username, t.me link, or id from list-chats")
     ta = sub.add_parser("test-alert", help="send a test alert through the notifiers")
     ta.add_argument("--level", choices=["notify", "wake"], default="notify")
     ta.add_argument("--notifier", action="append", help="only this notifier (repeatable)")
@@ -108,7 +133,7 @@ def main() -> None:
     logging.getLogger("httpx").setLevel(logging.WARNING)  # httpx logs URLs, which can contain bot tokens
 
     handlers = {
-        None: cmd_run, "run": cmd_run, "login": cmd_login, "list-chats": cmd_list_chats,
+        None: cmd_run, "run": cmd_run, "login": cmd_login, "list-chats": cmd_list_chats, "list-topics": cmd_list_topics,
         "test-alert": cmd_test_alert, "check-config": cmd_check_config,
     }
     try:
