@@ -78,8 +78,9 @@ class PushoverNotifier(Notifier):
             data["expire"] = self.cfg.expire
         if alert.url:
             data["url"] = alert.url[:512]
-        if self.cfg.sound:
-            data["sound"] = self.cfg.sound
+        sound = (self.cfg.wake_sound if alert.level == "wake" else None) or self.cfg.sound
+        if sound:
+            data["sound"] = sound
         if self.cfg.device:
             data["device"] = self.cfg.device
         r = await self.http.post(self.API, data=data)

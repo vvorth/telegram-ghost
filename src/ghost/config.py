@@ -81,7 +81,8 @@ class PushoverConfig(_Strict):
     notify_priority: int = Field(0, ge=-2, le=2)
     retry: int = Field(60, ge=30)  # emergency: re-alert every N seconds until acknowledged...
     expire: int = Field(1800, le=10800)  # ...for at most N seconds
-    sound: str | None = None
+    sound: str | None = None  # None = the sound chosen in the app
+    wake_sound: str | None = None  # sound for level=wake; a long one (persistent, alien, echo, updown) wakes better
     device: str | None = None
 
 

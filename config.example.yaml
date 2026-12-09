@@ -14,11 +14,12 @@ notifiers:
   pushover:
     app_token: ${PUSHOVER_APP_TOKEN}
     user_key: ${PUSHOVER_USER_KEY}
-    retry: 60               # wake = emergency priority: re-alerts every 60s...
-    expire: 1800            # ...for up to 30 min, until you acknowledge in the app
+    retry: 30               # wake = emergency priority: re-alerts every 30s (minimum)...
+    expire: 1800            # ...for up to 30 min, until you tap Acknowledge in the app
+    wake_sound: persistent  # long sound for wake alerts (also: alien, echo, updown, siren)
     # wake_priority: 2      # 2 = emergency (repeats, can use the alarm stream)
     # notify_priority: 0
-    # sound: persistent     # any Pushover sound name
+    # sound: pushover       # sound for notify alerts (default: the one set in the app)
     # device: my-phone      # limit to one device
 
   # ntfy:

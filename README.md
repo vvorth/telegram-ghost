@@ -129,7 +129,11 @@ Setup:
 3. In the Android app's settings, enable the DND override / alarm-stream option for emergency messages and give the
    app DND access when asked. Set its battery mode to *Unrestricted*.
 4. Emergency alerts keep repeating until you tap **Acknowledge** in the app.
-   `retry` (≥30 s) and `expire` (≤3 h) control how often and for how long.
+   `retry` (≥30 s) and `expire` (≤3 h) control how often and for how long. Pushover stops after 50 repeats.
+5. A short ding every 30–60 s won't wake most people. Set `wake_sound: persistent` (or `alien`, `echo`,
+   `updown`): these are Pushover's long sounds. In the app, have emergency messages play through the
+   **alarm** channel, then turn the phone's **alarm volume** up. On Android, alarm volume is separate from the
+   notification volume.
 
 ### 3. Twilio phone call: the strongest backup
 

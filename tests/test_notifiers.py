@@ -22,7 +22,8 @@ def test_ntfy_and_pushover_wake_payloads():
         seen[req.url.host] = req
         return httpx.Response(200, json={})
 
-    cfg = {"ntfy": {"topic": "t", "token": "tk"}, "pushover": {"app_token": "a", "user_key": "u"}}
+    cfg = {"ntfy": {"topic": "t", "token": "tk"},
+           "pushover": {"app_token": "a", "user_key": "u", "wake_sound": "persistent", "sound": "bike"}}
     res = run_with(handler, cfg, Alert("title", "body", "wake", "https://t.me/x/1"))
     assert res == {"ntfy": None, "pushover": None}
 
@@ -32,6 +33,10 @@ def test_ntfy_and_pushover_wake_payloads():
 
     po = parse_qs(seen["api.pushover.net"].content.decode())
     assert po["priority"] == ["2"] and po["retry"] == ["60"] and po["expire"] == ["1800"]
+    assert po["sound"] == ["persistent"]
+
+    run_with(handler, cfg, Alert("title", "body", "notify"))
+    assert parse_qs(seen["api.pushover.net"].content.decode())["sound"] == ["bike"]
 
 
 def test_failure_is_reported_without_url_and_retried():
