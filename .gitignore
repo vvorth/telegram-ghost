@@ -1,0 +1,15 @@
+# secrets & state
+.env
+config.yaml
+data/
+*.session
+*.session-journal
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+*.egg-info/
+dist/
+build/

@@ -1,0 +1,31 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "telegram-ghost"
+version = "0.1.0"
+description = "A Telegram userbot that watches chats on your behalf and wakes you up (even through Android Do Not Disturb)."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+dependencies = [
+    "telethon>=1.42,<2",
+    "httpx>=0.27",
+    "pydantic>=2.7",
+    "pyyaml>=6",
+    "tzdata",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+ghost = "ghost.__main__:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ghost"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

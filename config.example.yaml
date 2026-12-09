@@ -1,0 +1,66 @@
+# telegram-ghost configuration.
+# ${VAR} and ${VAR:-default} are substituted from the environment (.env).
+# Lines starting with # are not substituted, so commented sections may use unset vars.
+
+settings:
+  timezone: ${TZ:-UTC}
+  poll_interval: 120        # seconds; safety-net polling of watched chats in case an update is lost (0 = off)
+  max_message_age: 900      # ignore messages older than this many seconds (e.g. caught up after downtime)
+  control_prefix: /ghost    # type "/ghost help" in your Saved Messages
+  # heartbeat_url: ${HEARTBEAT_URL}   # dead man's switch, e.g. healthchecks.io: alerts you if the bot dies
+  heartbeat_interval: 300
+
+notifiers:
+  pushover:
+    app_token: ${PUSHOVER_APP_TOKEN}
+    user_key: ${PUSHOVER_USER_KEY}
+    retry: 60               # wake = emergency priority: re-alerts every 60s...
+    expire: 1800            # ...for up to 30 min, until you acknowledge in the app
+    # wake_priority: 2      # 2 = emergency (repeats, can use the alarm stream)
+    # notify_priority: 0
+    # sound: persistent     # any Pushover sound name
+    # device: my-phone      # limit to one device
+
+  # ntfy:
+  #   server: ${NTFY_SERVER:-https://ntfy.sh}
+  #   topic: ${NTFY_TOPIC}
+  #   token: ${NTFY_TOKEN}
+
+  # telegram_bot:
+  #   token: ${TG_BOT_TOKEN}
+  #   chat_id: ${TG_BOT_CHAT_ID}
+
+  # twilio:                 # real phone calls, only for level: wake
+  #   account_sid: ${TWILIO_ACCOUNT_SID}
+  #   auth_token: ${TWILIO_AUTH_TOKEN}
+  #   from_number: ${TWILIO_FROM}
+  #   to_number: ${TWILIO_TO}
+  #   calls: 2              # 2 calls within 15 min pass Android's "repeat callers" DND exception
+  #   gap_seconds: 30
+
+# Each rule: chats to watch, optional match conditions, and what to do.
+# chats / from_users accept @username, t.me links, or numeric ids (see `ghost list-chats`).
+# Match conditions are ANDed; within the text conditions any keyword OR the regex is enough.
+# No text conditions = every message matches. Use several rules for OR logic.
+rules:
+  - name: prod-alerts
+    chats: ["@my_alerts_channel"]
+    level: wake
+    match:
+      keywords: ["CRITICAL", "outage"]
+      regex: '\bP[01]\b'
+    cooldown: 300               # at most one alert per 5 minutes
+
+  - name: mentioned-at-night
+    chats: [-1001234567890]
+    level: wake
+    match:
+      mentions_me: true
+    active_hours: "22:00-08:00"
+
+  - name: boss-in-team-chat
+    chats: [-1009876543210]
+    level: notify
+    match:
+      from_users: ["@boss_username"]
+    notifiers: [pushover]

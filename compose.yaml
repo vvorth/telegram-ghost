@@ -1,0 +1,24 @@
+# Works with `docker compose` and `podman compose` / `podman-compose`.
+#
+#   docker compose run --rm ghost login       # once: interactive login, stores the session in the volume
+#   docker compose run --rm ghost list-chats  # find chat ids for config.yaml
+#   docker compose up -d                      # run
+#
+# On SELinux hosts (Fedora/RHEL with podman) change the config mount to ":ro,Z".
+services:
+  ghost:
+    build: .
+    container_name: telegram-ghost
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - ghost-data:/data
+      - ./config.yaml:/config/config.yaml:ro
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+volumes:
+  ghost-data:

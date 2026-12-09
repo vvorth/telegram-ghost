@@ -1,0 +1,178 @@
+# telegram-ghost
+
+A Telegram **userbot**: it logs in as *your* account (MTProto, via [Telethon](https://github.com/LonamiWebs/Telethon)),
+reads the chats you choose, and alerts you when something matters, loudly enough to get through Android's
+**Do Not Disturb** if you want it to.
+
+> **Why a userbot and not a regular bot?** A Bot API bot sees only chats it has been added to, and admins must
+> invite it. Watching groups and channels *as you* requires a user session. That session can do anything your
+> account can do, so treat the session file like a password.
+
+## Features
+
+- Rules per chat or channel: keywords, regex, specific senders, "mentions me", active hours (`22:00-08:00`), cooldowns
+- Two alert levels: `notify` (normal push) and `wake` (urgent: overrides DND, repeats, or places phone calls)
+- Notifiers: **Pushover** (default; emergency priority), **ntfy**, **Telegram bot**, **Twilio** voice calls
+- Reliability:
+  - auto-reconnect forever
+  - catches up on updates missed while disconnected
+  - a **polling safety net** for updates Telegram drops
+  - dedupe across the update stream and the poller
+  - albums alert once
+  - stale messages are ignored after downtime
+- Monitoring: a container healthcheck that needs a real API round-trip, plus an optional dead man's switch
+  (e.g. healthchecks.io) for when the bot itself dies
+- Control from your phone: type commands in your **Saved Messages**:
+  `/ghost status | rules | pause 2h | resume | test wake`
+
+## Quick start (Docker or Podman)
+
+1. Get `api_id`/`api_hash` at <https://my.telegram.org> → *API development tools*.
+2. Configure:
+   ```bash
+   cp .env.example .env                 # fill TG_API_ID, TG_API_HASH, PUSHOVER_APP_TOKEN, PUSHOVER_USER_KEY
+   cp config.example.yaml config.yaml   # define your rules
+   ```
+3. Log in once. This is interactive: Telegram sends a code to your app, and you may need your 2FA password.
+   The session is stored in the `ghost-data` volume.
+   ```bash
+   docker compose run --rm ghost login
+   docker compose run --rm ghost list-chats      # copy ids/usernames into config.yaml
+   docker compose run --rm ghost check-config
+   docker compose run --rm ghost test-alert --level wake
+   ```
+4. Run:
+   ```bash
+   docker compose up -d && docker compose logs -f
+   ```
+
+With Podman, replace `docker compose` with `podman compose` (or `podman-compose`). On SELinux hosts, add `,Z`
+to the config mount in `compose.yaml`. To run without compose:
+
+```bash
+podman build -t telegram-ghost .
+podman volume create ghost-data
+podman run -it --rm --env-file .env -v ghost-data:/data -v ./config.yaml:/config/config.yaml:ro telegram-ghost login
+podman run -d --name telegram-ghost --restart unless-stopped --env-file .env \
+  -v ghost-data:/data -v ./config.yaml:/config/config.yaml:ro telegram-ghost
+```
+
+To survive reboots with rootless Podman, use `podman generate systemd --new` or a Quadlet `.container` unit,
+plus `loginctl enable-linger`.
+
+### Local development
+
+```bash
+uv venv && uv pip install -e '.[dev]'
+.venv/bin/pytest
+TG_SESSION=./data/ghost GHOST_CONFIG=config.yaml .venv/bin/ghost login
+```
+
+## Configuration
+
+See [`config.example.yaml`](config.example.yaml). In short:
+
+```yaml
+rules:
+  - name: prod-alerts
+    chats: ["@my_alerts_channel", -1001234567890]   # @username, t.me link, or id from `ghost list-chats`
+    level: wake                  # wake | notify
+    match:
+      keywords: ["CRITICAL"]     # case-insensitive; any keyword OR the regex
+      regex: '\bP[01]\b'
+      from_users: ["@alice"]     # optional sender filter
+      mentions_me: false
+    active_hours: "22:00-08:00"  # optional, in settings.timezone
+    cooldown: 300
+    notifiers: [pushover, twilio]  # default: all configured
+```
+
+Conditions are ANDed. A rule without text conditions matches every message. To combine rules with OR, add more rules.
+
+## Waking up through Android Do Not Disturb
+
+Android lets an app's notifications through DND only when **both** of these hold:
+
+1. **The app is allowed to interrupt.** Go to Settings → Notifications → Do Not Disturb (called **Modes** on
+   Android 15/16; the menu differs by vendor) → *Apps* → add the app.
+2. **The app posts on a channel marked "Override Do Not Disturb"**, or plays sound on the **alarm** stream, which DND
+   lets through by default.
+
+Battery optimisation is the other way alerts get lost. For the receiving app, set Settings → Apps → *app* →
+Battery → **Unrestricted**. On Samsung, also add it to *Never sleeping apps*. On Xiaomi, enable *Autostart*.
+
+Pushover is the configured default. The other options remain available.
+
+### 1. ntfy (free, open source, self-hostable)
+
+`level: wake` sends **priority 5 (max)**.
+
+- Install ntfy (Play Store or F-Droid) and subscribe to your `NTFY_TOPIC`. Use a long random name: on public
+  ntfy.sh the topic name is the only secret. You can self-host and set `token` instead.
+- In the subscription's settings, turn on **"Keep alerting for highest priority"**. This makes the alert insistent:
+  it keeps ringing until you dismiss it. Also enable the DND override for that subscription or for its
+  max-priority notification channel. (Android settings → Apps → ntfy → Notifications → channel *Max priority* →
+  **Override Do Not Disturb**.)
+- Add ntfy to the DND/Modes *Apps* exceptions, as in step 1 above.
+- On phones without Google services, or if FCM is unreliable, enable **Instant delivery**. It keeps a websocket open.
+
+### 2. Pushover ($5 one-time per platform): emergency priority (default)
+
+`level: wake` sends **priority 2 (emergency)**. The alert repeats every `retry` seconds until you acknowledge it
+in the app, or until `expire` passes. On Android it can sound through the **alarm channel**, like an alarm clock.
+Allow Pushover under Settings → Do Not Disturb → Apps, and enable its DND override in the app's settings.
+You may have to repeat this after picking new alert sounds.
+
+Setup:
+1. Create an account at <https://pushover.net> and install the Android app. Your **user key** is on the dashboard.
+2. *Create an Application/API Token* → that's `PUSHOVER_APP_TOKEN`. Put both in `.env`.
+3. In the Android app's settings, enable the DND override / alarm-stream option for emergency messages and give the
+   app DND access when asked. Set its battery mode to *Unrestricted*.
+4. Emergency alerts keep repeating until you tap **Acknowledge** in the app.
+   `retry` (≥30 s) and `expire` (≤3 h) control how often and for how long.
+
+### 3. Twilio phone call: the strongest backup
+
+The phone dialer is the most privileged app on the phone. In DND/Modes → *People* → *Calls*, either:
+
+- enable **"Allow repeat callers"**: a second call from the same number within 15 minutes rings through. The
+  default `calls: 2` does exactly this. Or
+- save the Twilio number as a contact, **star** it, and allow *Starred contacts*.
+
+This costs a few cents per call. Use it as an extra notifier on `wake` rules, together with Pushover.
+
+### 4. Telegram bot (free, least reliable)
+
+Alerts arrive as messages from your own bot (`telegram_bot` notifier). Telegram on Android supports per-chat
+custom notifications. You can then try marking that chat's notification channel *Override DND*. Delivery still
+depends on Telegram's push, and no repeat or alarm stream is used. Use it for `notify`, not for waking up.
+
+### Test it for real
+
+Turn DND on, lock the phone, run `/ghost test wake` from Saved Messages, and put the phone across the room.
+Re-test after Android or app updates: OEM updates are known to reset these permissions.
+
+## Reliability notes
+
+- **Updates:** Telegram pushes updates over the open connection, and Telethon reconnects and catches up. For large
+  channels, Telegram sometimes delays or skips pushes, so the poller re-reads every watched chat every
+  `poll_interval` seconds. Messages are deduped by id, so you never get two alerts for one message.
+- **Bot death is the real risk.** A crashed container, a revoked session, or a lost network means silence, and
+  silence looks like "nothing happened". Set `heartbeat_url` to a [healthchecks.io](https://healthchecks.io)
+  check (or similar) that alerts you through ntfy or Pushover when the pings stop. The container healthcheck plus
+  `restart: unless-stopped` handles the rest.
+- **The session file** (`/data/ghost.session`) is full account access. It is created with mode 600 inside a named
+  volume. You can revoke it anytime under Telegram → Settings → Devices.
+- **Terms of service:** userbots are permitted through Telegram's API, but abusive automation gets accounts
+  limited. This bot only reads and replies in your Saved Messages, which is low risk. Don't use it to spam.
+
+## Project layout
+
+```
+src/ghost/
+  __main__.py   CLI: run, login, list-chats, test-alert, check-config
+  app.py        Telethon client, handlers, poller, heartbeat, Saved Messages commands
+  rules.py      pure matching / dedupe / cooldown engine (unit-tested)
+  notifiers.py  ntfy, Pushover, Telegram bot, Twilio + retrying dispatcher
+  config.py     YAML + ${ENV} config schema (pydantic)
+```
