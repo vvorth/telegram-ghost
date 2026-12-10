@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
@@ -19,13 +20,18 @@ from telethon.tl.custom import Message
 from telethon.tl.types import Channel, ForumTopic
 
 from . import __version__
-from .config import Config, RuleConfig, TelegramCreds
+from .config import Config, Level, RuleConfig, TelegramCreds
 from .notifiers import Alert, Dispatcher, build_notifiers
-from .rules import CompiledRule, Engine, MessageView, parse_duration
+from .rules import FOREVER, CompiledRule, Engine, MessageView, parse_duration
 
 log = logging.getLogger(__name__)
 
 HEALTH_FILE = Path(os.environ.get("GHOST_HEALTH_FILE", "/tmp/ghost.health"))
+
+
+def state_file(creds: TelegramCreds) -> Path:
+    """Pause/disarm state, kept next to the session so it survives restarts."""
+    return Path(os.environ.get("GHOST_STATE_FILE") or Path(creds.session).parent / "ghost-state.json")
 
 
 def make_client(creds: TelegramCreds) -> TelegramClient:
@@ -87,6 +93,8 @@ class Ghost:
         self.http = httpx.AsyncClient(timeout=20, headers={"User-Agent": f"telegram-ghost/{__version__}"})
         self.dispatcher = Dispatcher(build_notifiers(cfg.notifiers, self.http))
         self.engine = Engine([], self.tz, cfg.settings.max_message_age)
+        self.state_path = state_file(creds)
+        self._load_state()
         self.watched: set[int] = set()
         self.cursors: dict[int, int] = {}
         self.forums: dict[int, dict[int, str]] = {}  # forum chat id -> {topic id: title}
@@ -136,6 +144,30 @@ class Ghost:
             return 0
         log.error("disconnected from Telegram unexpectedly")
         return 1
+
+    def _load_state(self) -> None:
+        try:
+            self.engine.restore(json.loads(self.state_path.read_text()))
+        except FileNotFoundError:
+            return
+        except Exception as e:  # noqa: BLE001
+            log.warning("ignoring unreadable state file %s: %s", self.state_path, e)
+            return
+        if not self.engine.paging_armed(datetime.now(UTC)):
+            log.warning("paging is DISARMED (%s): wake alerts are sent as notify", self._until(self.engine.disarmed_until))
+
+    def _save_state(self) -> None:
+        try:
+            tmp = self.state_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self.engine.snapshot()))
+            tmp.replace(self.state_path)
+        except OSError as e:
+            log.warning("cannot save state to %s (it will reset on restart): %s", self.state_path, e)
+
+    def _until(self, t: datetime | None) -> str:
+        if t is None:
+            return "-"
+        return "until re-armed" if t == FOREVER else f"until {t.astimezone(self.tz):%Y-%m-%d %H:%M}"
 
     def _request_stop(self) -> None:
         log.info("shutting down...")
@@ -229,13 +261,13 @@ class Ghost:
         chat = await msg.get_chat()
         sender = await msg.get_sender()
         for rule in fired:
-            alert = self._make_alert(rule, msg, chat, sender)
+            alert = self._make_alert(rule, msg, chat, sender, self.engine.effective_level(rule.cfg.level, datetime.now(UTC)))
             log.info("rule %r fired for message %s in %s", rule.name, msg.id, chat_id)
             results = await self.dispatcher.send(alert, rule.cfg.notifiers)
             self.alerts_sent += 1
             self.last_alert = f"{datetime.now(self.tz):%Y-%m-%d %H:%M} {alert.title} ({_fmt_results(results)})"
 
-    def _make_alert(self, rule: CompiledRule, msg: Message, chat: object, sender: object) -> Alert:
+    def _make_alert(self, rule: CompiledRule, msg: Message, chat: object, sender: object, level: Level) -> Alert:
         chat_name = utils.get_display_name(chat) if chat else str(msg.chat_id)
         where = chat_name
         topics = self.forums.get(msg.chat_id)
@@ -245,7 +277,9 @@ class Ghost:
         sender_name = utils.get_display_name(sender) if sender else ""
         text = msg.raw_text or ("[media]" if msg.media else "[no text]")
         body = f"{sender_name}: {text}" if sender_name and sender_name != chat_name else text
-        return Alert(title=f"{rule.name} · {where}", body=body, level=rule.cfg.level, url=message_link(chat, msg.id))
+        if level != rule.cfg.level:
+            body = f"[paging disarmed: would have paged]\n{body}"
+        return Alert(title=f"{rule.name} · {where}", body=body, level=level, url=message_link(chat, msg.id))
 
     # ---------------------------------------------------------------- background loops
 
@@ -303,22 +337,38 @@ class Ghost:
                 f"connected: {self.client.is_connected()}",
                 f"watching {len(self.watched)} chats, {len(self.engine.rules)} rules",
                 f"notifiers: {', '.join(self.dispatcher.notifiers)}",
-                f"paused until {paused.astimezone(self.tz):%Y-%m-%d %H:%M}" if paused and paused > now else "active",
+                f"paused {self._until(paused)}" if paused and paused > now else "active",
+                "paging: armed" if self.engine.paging_armed(now)
+                else f"paging: DISARMED {self._until(self.engine.disarmed_until)} (wake alerts sent as notify)",
                 f"alerts sent: {self.alerts_sent}",
                 f"last alert: {self.last_alert or '-'}",
             ])
         if cmd == "pause":
             self.engine.paused_until = now + parse_duration(args[0] if args else "1h")
-            return f"paused until {self.engine.paused_until.astimezone(self.tz):%Y-%m-%d %H:%M}"
+            self._save_state()
+            return f"paused {self._until(self.engine.paused_until)}"
         if cmd == "resume":
             self.engine.paused_until = None
+            self._save_state()
             return "resumed"
+        if cmd == "disarm":
+            self.engine.disarmed_until = now + parse_duration(args[0]) if args else FOREVER
+            self._save_state()
+            log.info("paging disarmed %s", self._until(self.engine.disarmed_until))
+            return (f"paging DISARMED {self._until(self.engine.disarmed_until)}: "
+                    f"wake rules alert as notify (no DND override). `{p} arm` to re-arm")
+        if cmd == "arm":
+            self.engine.disarmed_until = None
+            self._save_state()
+            log.info("paging armed")
+            return "paging armed: wake rules page again"
         if cmd == "test":
             level = args[0] if args else "notify"
             if level not in ("wake", "notify"):
                 raise ValueError("level must be wake or notify")
             results = await self.dispatcher.send(Alert("telegram-ghost test", f"Test alert ({level})", level))  # type: ignore[arg-type]
-            return f"test {level}: {_fmt_results(results)}"
+            note = "" if self.engine.paging_armed(now) else "\n(note: paging is disarmed, real wake alerts go out as notify)"
+            return f"test {level}: {_fmt_results(results)}{note}"
         if cmd == "rules":
             return "\n".join(
                 f"• {r.name}: {r.cfg.level}, {len(r.chat_ids)} chat(s)"
@@ -327,7 +377,13 @@ class Ghost:
                 + (f", cooldown {r.cfg.cooldown}s" if r.cfg.cooldown else "")
                 for r in self.engine.rules
             ) or "no rules"
-        return (f"{p} status | {p} rules | {p} pause [30m|2h|1d] | {p} resume | {p} test [notify|wake]")
+        return "\n".join([
+            f"{p} status",
+            f"{p} rules",
+            f"{p} arm | {p} disarm [8h]   (paging on/off; no duration = until armed)",
+            f"{p} pause [30m|2h|1d] | {p} resume   (all alerts)",
+            f"{p} test [notify|wake]",
+        ])
 
 
 def _fmt_results(results: dict[str, str | None]) -> str:

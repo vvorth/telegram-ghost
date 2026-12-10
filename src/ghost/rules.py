@@ -5,9 +5,11 @@ from __future__ import annotations
 import re
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, tzinfo
+from datetime import UTC, datetime, timedelta, tzinfo
 
-from .config import ActiveHours, RuleConfig
+from .config import ActiveHours, Level, RuleConfig
+
+FOREVER = datetime.max.replace(tzinfo=UTC)  # "until re-armed"
 
 _DURATION_RE = re.compile(r"^(\d+)\s*([smhd]?)$", re.I)
 _UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "": 60}
@@ -106,14 +108,34 @@ class _LRUSet:
 class Engine:
     """Decides which rules fire for a message. Deduplicates messages seen via both the
     update stream and the poller, and applies pause, max age, active hours, cooldown
-    and album (grouped media) suppression."""
+    and album (grouped media) suppression.
+
+    Paging (wake-level alerts) can be disarmed: wake rules still fire but are
+    delivered as notify, so nothing overrides Do Not Disturb or places calls."""
 
     def __init__(self, rules: list[CompiledRule], tz: tzinfo, max_age: int = 900) -> None:
         self.rules = rules
         self.tz = tz
         self.max_age = max_age
         self.paused_until: datetime | None = None
+        self.disarmed_until: datetime | None = None  # FOREVER = until re-armed
         self._seen = _LRUSet(10_000)
+
+    def paging_armed(self, now: datetime) -> bool:
+        return self.disarmed_until is None or now >= self.disarmed_until
+
+    def effective_level(self, level: Level, now: datetime) -> Level:
+        return "notify" if level == "wake" and not self.paging_armed(now) else level
+
+    def snapshot(self) -> dict[str, str | None]:
+        """Control state worth keeping across restarts."""
+        return {k: (v.isoformat() if v else None)
+                for k, v in (("paused_until", self.paused_until), ("disarmed_until", self.disarmed_until))}
+
+    def restore(self, state: dict[str, str | None]) -> None:
+        for k in ("paused_until", "disarmed_until"):
+            v = state.get(k)
+            setattr(self, k, datetime.fromisoformat(v) if v else None)
 
     def evaluate(self, msg: MessageView, now: datetime) -> list[CompiledRule]:
         if not self._seen.add((msg.chat_id, msg.msg_id)):

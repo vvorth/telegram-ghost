@@ -3,7 +3,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from ghost.config import RuleConfig
-from ghost.rules import CompiledRule, Engine, MessageView, parse_duration
+from ghost.rules import FOREVER, CompiledRule, Engine, MessageView, parse_duration
 
 NOW = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
 
@@ -106,3 +106,24 @@ def test_active_hours():
     e = engine(rule(active_hours="22:00-08:00"))
     assert not e.evaluate(msg(mid=1), NOW)  # noon
     assert e.evaluate(msg(mid=2, date=NOW.replace(hour=23)), NOW.replace(hour=23))
+
+
+def test_paging_disarm_downgrades_wake_only():
+    e = engine()
+    assert e.paging_armed(NOW) and e.effective_level("wake", NOW) == "wake"
+    e.disarmed_until = NOW + timedelta(hours=2)
+    assert e.effective_level("wake", NOW) == "notify"
+    assert e.effective_level("notify", NOW) == "notify"
+    assert e.effective_level("wake", NOW + timedelta(hours=2)) == "wake"  # re-arms itself
+    e.disarmed_until = FOREVER
+    assert not e.paging_armed(NOW + timedelta(days=3650))
+
+
+def test_control_state_round_trip():
+    e = engine()
+    e.paused_until, e.disarmed_until = NOW, FOREVER
+    f = engine()
+    f.restore(e.snapshot())
+    assert (f.paused_until, f.disarmed_until) == (NOW, FOREVER)
+    f.restore({})
+    assert f.paused_until is None and f.disarmed_until is None

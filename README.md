@@ -24,7 +24,7 @@ reads the chats you choose, and alerts you when something matters, loudly enough
 - Monitoring: a container healthcheck that needs a real API round-trip, plus an optional dead man's switch
   (e.g. healthchecks.io) for when the bot itself dies
 - Control from your phone: type commands in your **Saved Messages**:
-  `/ghost status | rules | pause 2h | resume | test wake`
+  `/ghost status | rules | arm | disarm 8h | pause 2h | resume | test wake`
 
 ## Quick start (Docker or Podman)
 
@@ -163,6 +163,22 @@ depends on Telegram's push, and no repeat or alarm stream is used. Use it for `n
 
 Turn DND on, lock the phone, run `/ghost test wake` from Saved Messages, and put the phone across the room.
 Re-test after Android or app updates: OEM updates are known to reset these permissions.
+
+## Arming and disarming paging
+
+`level: wake` rules *page* you: they override DND, repeat, or place calls. When you're off call, disarm paging
+instead of pausing everything:
+
+```
+/ghost disarm        # until you re-arm
+/ghost disarm 8h     # re-arms itself after 8 hours
+/ghost arm
+```
+
+While disarmed, wake rules still fire but are delivered as `notify` (normal priority, no Twilio call unless
+`twilio.on_notify` is set), with a "[paging disarmed]" marker. `/ghost pause` still silences everything. Both
+states are saved to `ghost-state.json` next to the session (override with `GHOST_STATE_FILE`), so a restart
+doesn't silently re-arm or un-pause; `/ghost status` and the startup log show the current state.
 
 ## Reliability notes
 
