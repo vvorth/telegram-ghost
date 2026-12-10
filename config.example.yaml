@@ -9,6 +9,8 @@ settings:
   control_prefix: /ghost    # type "/ghost help" in your Saved Messages
   # heartbeat_url: ${HEARTBEAT_URL}   # dead man's switch, e.g. healthchecks.io: alerts you if the bot dies
   heartbeat_interval: 300
+  status_pin: true          # keep a live status message pinned in Saved Messages (armed/paused, last alert)
+  status_interval: 60       # seconds between refreshes; a stale "updated" time means the bot is down
 
 notifiers:
   pushover:

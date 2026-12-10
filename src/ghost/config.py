@@ -155,6 +155,8 @@ class Settings(_Strict):
     control_prefix: str = "/ghost"
     heartbeat_url: str | None = None
     heartbeat_interval: int = Field(300, ge=30)
+    status_pin: bool = True  # keep a live status message pinned in Saved Messages
+    status_interval: int = Field(60, ge=30)  # seconds between refreshes of the pinned status
 
     @field_validator("timezone")
     @classmethod

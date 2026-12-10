@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 from telethon import TelegramClient, events, functions, utils
-from telethon.errors import FloodWaitError
+from telethon.errors import FloodWaitError, MessageIdInvalidError, MessageNotModifiedError
 from telethon.tl.custom import Message
 from telethon.tl.types import Channel, ForumTopic
 
@@ -94,6 +94,7 @@ class Ghost:
         self.dispatcher = Dispatcher(build_notifiers(cfg.notifiers, self.http))
         self.engine = Engine([], self.tz, cfg.settings.max_message_age)
         self.state_path = state_file(creds)
+        self.status_msg_id: int | None = None  # the pinned live status in Saved Messages
         self._load_state()
         self.watched: set[int] = set()
         self.cursors: dict[int, int] = {}
@@ -101,7 +102,10 @@ class Ghost:
         self.started = datetime.now(UTC)
         self.alerts_sent = 0
         self.last_alert: str | None = None
+        self.last_alert_short: str | None = None  # for the pinned status
         self._stopping = False
+        self._pin_lock = asyncio.Lock()
+        self._pin_text: str | None = None
 
     # ---------------------------------------------------------------- startup
 
@@ -133,6 +137,8 @@ class Ghost:
         tasks = [asyncio.create_task(self._heartbeat_loop())]
         if self.cfg.settings.poll_interval:
             tasks.append(asyncio.create_task(self._poll_loop()))
+        if self.cfg.settings.status_pin:
+            tasks.append(asyncio.create_task(self._pin_loop()))
         try:
             await self.client.run_until_disconnected()
         finally:
@@ -147,7 +153,9 @@ class Ghost:
 
     def _load_state(self) -> None:
         try:
-            self.engine.restore(json.loads(self.state_path.read_text()))
+            state = json.loads(self.state_path.read_text())
+            self.engine.restore(state)
+            self.status_msg_id = state.get("status_msg_id")
         except FileNotFoundError:
             return
         except Exception as e:  # noqa: BLE001
@@ -159,7 +167,7 @@ class Ghost:
     def _save_state(self) -> None:
         try:
             tmp = self.state_path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(self.engine.snapshot()))
+            tmp.write_text(json.dumps({**self.engine.snapshot(), "status_msg_id": self.status_msg_id}))
             tmp.replace(self.state_path)
         except OSError as e:
             log.warning("cannot save state to %s (it will reset on restart): %s", self.state_path, e)
@@ -172,7 +180,15 @@ class Ghost:
     def _request_stop(self) -> None:
         log.info("shutting down...")
         self._stopping = True
-        asyncio.ensure_future(self.client.disconnect())
+        asyncio.ensure_future(self._shutdown())
+
+    async def _shutdown(self) -> None:
+        if self.cfg.settings.status_pin:
+            try:
+                await asyncio.wait_for(self._refresh_pin(stopped=True), 5)
+            except Exception as e:  # noqa: BLE001
+                log.warning("cannot mark the pinned status as stopped: %s", type(e).__name__)
+        await self.client.disconnect()
 
     async def _resolve(self, ref: int | str) -> int:
         try:
@@ -266,6 +282,11 @@ class Ghost:
             results = await self.dispatcher.send(alert, rule.cfg.notifiers)
             self.alerts_sent += 1
             self.last_alert = f"{datetime.now(self.tz):%Y-%m-%d %H:%M} {alert.title} ({_fmt_results(results)})"
+            failed = [n for n, err in results.items() if err is not None]
+            self.last_alert_short = (f"{datetime.now(self.tz):%H:%M} {alert.title}"
+                                     + (f" ⚠️ failed: {', '.join(failed)}" if failed else ""))
+        if self.cfg.settings.status_pin:
+            asyncio.ensure_future(self._refresh_pin())
 
     def _make_alert(self, rule: CompiledRule, msg: Message, chat: object, sender: object, level: Level) -> Alert:
         chat_name = utils.get_display_name(chat) if chat else str(msg.chat_id)
@@ -315,6 +336,61 @@ class Ghost:
                 log.warning("heartbeat failed: %s", type(e).__name__)
             await asyncio.sleep(30)
 
+    # ---------------------------------------------------------------- pinned live status
+
+    def render_pin(self, now: datetime, stopped: bool = False) -> str:
+        e = self.engine
+        if stopped:
+            head = "⚫ STOPPED: no alerts until it restarts"
+        elif e.paused_until and e.paused_until > now:
+            head = f"⏸ PAUSED {self._until(e.paused_until)}: no alerts at all"
+        elif not e.paging_armed(now):
+            head = f"🟡 paging DISARMED {self._until(e.disarmed_until)}: wake alerts sent as notify"
+        else:
+            head = "🟢 armed: paging on"
+        p = self.cfg.settings.control_prefix
+        return "\n".join([
+            f"👻 telegram-ghost · {head}",
+            f"watching {len(self.watched)} chats · {len(e.rules)} rules · {', '.join(self.dispatcher.notifiers)}",
+            f"alerts: {self.alerts_sent} · last: {self.last_alert_short or '-'}",
+            f"updated {now.astimezone(self.tz):%Y-%m-%d %H:%M %Z}"
+            + ("" if stopped else f" (refreshes every {self.cfg.settings.status_interval // 60 or 1} min; older = bot is down)"),
+            f"{p} arm · {p} disarm 8h · {p} pause 1h · {p} resume · {p} help",
+        ])
+
+    async def _refresh_pin(self, stopped: bool = False) -> None:
+        """Edit the pinned status in Saved Messages; create and pin it if it is missing."""
+        async with self._pin_lock:
+            text = self.render_pin(datetime.now(UTC), stopped)
+            if text == self._pin_text:
+                return
+            if self.status_msg_id is not None:
+                try:
+                    await self.client.edit_message("me", self.status_msg_id, text, parse_mode=None)
+                    self._pin_text = text
+                    return
+                except MessageNotModifiedError:
+                    self._pin_text = text
+                    return
+                except MessageIdInvalidError:
+                    log.info("pinned status message is gone; posting a new one")
+            msg = await self.client.send_message("me", text, silent=True, parse_mode=None)
+            await self.client.pin_message("me", msg, notify=False)
+            self.status_msg_id = msg.id
+            self._pin_text = text
+            self._save_state()
+
+    async def _pin_loop(self) -> None:
+        while True:
+            try:
+                await self._refresh_pin()
+            except FloodWaitError as e:
+                log.warning("flood wait %ss while updating the pinned status", e.seconds)
+                await asyncio.sleep(e.seconds)
+            except Exception:  # noqa: BLE001
+                log.exception("updating the pinned status failed")
+            await asyncio.sleep(self.cfg.settings.status_interval)
+
     # ---------------------------------------------------------------- control commands
 
     async def _on_control(self, event: events.NewMessage.Event) -> None:
@@ -325,6 +401,8 @@ class Ghost:
         except ValueError as e:
             reply = f"error: {e}"
         await event.reply(reply)
+        if self.cfg.settings.status_pin and cmd in ("arm", "disarm", "pause", "resume", "pin"):
+            await self._refresh_pin()
 
     async def _control(self, cmd: str, args: list[str]) -> str:
         p = self.cfg.settings.control_prefix
@@ -369,6 +447,14 @@ class Ghost:
             results = await self.dispatcher.send(Alert("telegram-ghost test", f"Test alert ({level})", level))  # type: ignore[arg-type]
             note = "" if self.engine.paging_armed(now) else "\n(note: paging is disarmed, real wake alerts go out as notify)"
             return f"test {level}: {_fmt_results(results)}{note}"
+        if cmd == "pin":
+            if not self.cfg.settings.status_pin:
+                return "the pinned status is off (settings.status_pin)"
+            async with self._pin_lock:
+                old, self.status_msg_id, self._pin_text = self.status_msg_id, None, None
+                if old is not None:
+                    await self.client.delete_messages("me", [old])
+            return "status re-posted and pinned"
         if cmd == "rules":
             return "\n".join(
                 f"• {r.name}: {r.cfg.level}, {len(r.chat_ids)} chat(s)"
@@ -383,6 +469,7 @@ class Ghost:
             f"{p} arm | {p} disarm [8h]   (paging on/off; no duration = until armed)",
             f"{p} pause [30m|2h|1d] | {p} resume   (all alerts)",
             f"{p} test [notify|wake]",
+            f"{p} pin   (re-post the pinned live status)",
         ])
 
 

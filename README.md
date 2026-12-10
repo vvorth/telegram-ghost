@@ -24,7 +24,8 @@ reads the chats you choose, and alerts you when something matters, loudly enough
 - Monitoring: a container healthcheck that needs a real API round-trip, plus an optional dead man's switch
   (e.g. healthchecks.io) for when the bot itself dies
 - Control from your phone: type commands in your **Saved Messages**:
-  `/ghost status | rules | arm | disarm 8h | pause 2h | resume | test wake`
+  `/ghost status | rules | arm | disarm 8h | pause 2h | resume | test wake | pin`, and a pinned
+  live status message at the top of that chat
 
 ## Quick start (Docker or Podman)
 
@@ -179,6 +180,23 @@ While disarmed, wake rules still fire but are delivered as `notify` (normal prio
 `twilio.on_notify` is set), with a "[paging disarmed]" marker. `/ghost pause` still silences everything. Both
 states are saved to `ghost-state.json` next to the session (override with `GHOST_STATE_FILE`), so a restart
 doesn't silently re-arm or un-pause; `/ghost status` and the startup log show the current state.
+
+## Pinned live status
+
+The bot keeps one message pinned at the top of your **Saved Messages** and edits it in place:
+
+```
+👻 telegram-ghost · 🟢 armed: paging on
+watching 12 chats · 5 rules · pushover, twilio
+alerts: 3 · last: 03:12 prod-alerts · Alerts channel
+updated 2026-12-10 04:50 CET (refreshes every 1 min; older = bot is down)
+/ghost arm · /ghost disarm 8h · /ghost pause 1h · /ghost resume · /ghost help
+```
+
+The first line shows 🟢 armed, 🟡 paging disarmed, ⏸ paused, or ⚫ stopped (set on a clean shutdown). It updates
+right away after an alert or a control command, and every `status_interval` seconds (default 60) otherwise. If the
+bot crashes, the `updated` time stops moving, so an old time means the bot is down. Edits never notify. If you
+delete or unpin the message, `/ghost pin` posts a fresh one. Turn it off with `settings.status_pin: false`.
 
 ## Reliability notes
 
