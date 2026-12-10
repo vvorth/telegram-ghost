@@ -151,7 +151,8 @@ class RuleConfig(_Strict):
 class Settings(_Strict):
     timezone: str = "UTC"
     poll_interval: int = Field(120, ge=0)  # safety-net polling; 0 disables
-    max_message_age: int = Field(900, ge=0)  # 0 disables
+    max_message_age: int = Field(900, ge=0)  # 0 disables (live messages only; see catchup_limit)
+    catchup_limit: int = Field(500, ge=0)  # after downtime, re-check up to N missed messages per chat; 0 disables
     control_prefix: str = "/ghost"
     heartbeat_url: str | None = None
     heartbeat_interval: int = Field(300, ge=30)

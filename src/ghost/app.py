@@ -21,6 +21,7 @@ from telethon.tl.types import Channel, ForumTopic
 
 from . import __version__
 from .config import Config, Level, RuleConfig, TelegramCreds
+from .catchup import MissedHit, build_summary, summary_notifiers
 from .notifiers import Alert, Dispatcher, build_notifiers
 from .rules import FOREVER, CompiledRule, Engine, MessageView, parse_duration
 
@@ -95,6 +96,8 @@ class Ghost:
         self.engine = Engine([], self.tz, cfg.settings.max_message_age)
         self.state_path = state_file(creds)
         self.status_msg_id: int | None = None  # the pinned live status in Saved Messages
+        self.saved_cursors: dict[int, int] = {}  # last processed message per chat, from the previous run
+        self.down_since: datetime | None = None  # last time the previous run was known alive
         self._load_state()
         self.watched: set[int] = set()
         self.cursors: dict[int, int] = {}
@@ -156,6 +159,8 @@ class Ghost:
             state = json.loads(self.state_path.read_text())
             self.engine.restore(state)
             self.status_msg_id = state.get("status_msg_id")
+            self.saved_cursors = {int(k): int(v) for k, v in (state.get("cursors") or {}).items()}
+            self.down_since = datetime.fromisoformat(state["alive_at"]) if state.get("alive_at") else None
         except FileNotFoundError:
             return
         except Exception as e:  # noqa: BLE001
@@ -167,7 +172,12 @@ class Ghost:
     def _save_state(self) -> None:
         try:
             tmp = self.state_path.with_suffix(".tmp")
-            tmp.write_text(json.dumps({**self.engine.snapshot(), "status_msg_id": self.status_msg_id}))
+            tmp.write_text(json.dumps({
+                **self.engine.snapshot(),
+                "status_msg_id": self.status_msg_id,
+                "cursors": {str(k): v for k, v in {**self.saved_cursors, **self.cursors}.items()},
+                "alive_at": datetime.now(UTC).isoformat(),
+            }))
             tmp.replace(self.state_path)
         except OSError as e:
             log.warning("cannot save state to %s (it will reset on restart): %s", self.state_path, e)
@@ -188,6 +198,7 @@ class Ghost:
                 await asyncio.wait_for(self._refresh_pin(stopped=True), 5)
             except Exception as e:  # noqa: BLE001
                 log.warning("cannot mark the pinned status as stopped: %s", type(e).__name__)
+        self._save_state()
         await self.client.disconnect()
 
     async def _resolve(self, ref: int | str) -> int:
@@ -244,19 +255,49 @@ class Ghost:
         )
 
     async def _init_cursors(self) -> None:
+        """Start each chat where the previous run stopped and check what arrived meanwhile.
+        Chats without a saved position (first run, newly added) start at their newest message."""
+        limit = self.cfg.settings.catchup_limit
+        hits: list[MissedHit] = []
+        truncated: list[str] = []
         for chat_id in self.watched:
+            since = self.saved_cursors.get(chat_id) if limit else None
             try:
-                latest = await self.client.get_messages(chat_id, limit=1)
-                self.cursors[chat_id] = latest[0].id if latest else 0
+                if since is None:
+                    latest = await self.client.get_messages(chat_id, limit=1)
+                    self.cursors[chat_id] = latest[0].id if latest else 0
+                    continue
+                msgs = await self.client.get_messages(chat_id, min_id=since, limit=limit + 1)  # newest first
+                self.cursors[chat_id] = max(since, msgs[0].id) if msgs else since
+                if len(msgs) > limit:
+                    msgs = msgs[:limit]
+                    truncated.append(utils.get_display_name(await msgs[0].get_chat()) or str(chat_id))
+                for m in reversed(msgs):
+                    hits += await self._process(m, catchup=True)
             except Exception as e:  # noqa: BLE001
-                log.warning("cannot read history of %s (polling disabled for it): %s", chat_id, e)
+                log.warning("cannot read history of %s (polling and catch-up disabled for it): %s", chat_id, e)
+        self.saved_cursors = {}  # forget chats that are no longer watched
+        self._save_state()
+        if hits:
+            await self._send_missed(hits, truncated)
+        elif self.down_since:
+            log.info("caught up since %s: nothing missed", self.down_since.astimezone(self.tz))
+
+    async def _send_missed(self, hits: list[MissedHit], truncated: list[str]) -> None:
+        now = datetime.now(UTC)
+        alert = build_summary(hits, self.down_since, now, self.tz, truncated)
+        log.warning("%d alert(s) would have fired while down; sending a summary (%s)", len(hits), alert.level)
+        results = await self.dispatcher.send(alert, summary_notifiers(hits))
+        self._record_alert(alert, results)
 
     # ---------------------------------------------------------------- messages
 
     async def _on_new_message(self, event: events.NewMessage.Event) -> None:
         await self._process(event.message)
 
-    async def _process(self, msg: Message) -> None:
+    async def _process(self, msg: Message, catchup: bool = False) -> list[MissedHit]:
+        """Evaluate a message and send its alerts. With catchup, judge it as of when it
+        arrived (pause, disarm, active hours, cooldown) and return the alerts instead."""
         chat_id = msg.chat_id
         if msg.id > self.cursors.get(chat_id, 0):
             self.cursors[chat_id] = msg.id
@@ -271,20 +312,29 @@ class Ghost:
             grouped_id=msg.grouped_id,
             topic_id=topic_of(msg) if chat_id in self.forums else None,
         )
-        fired = self.engine.evaluate(view, datetime.now(UTC))
+        when = msg.date if catchup else datetime.now(UTC)
+        fired = self.engine.evaluate(view, when)
         if not fired:
-            return
+            return []
         chat = await msg.get_chat()
         sender = await msg.get_sender()
-        for rule in fired:
-            alert = self._make_alert(rule, msg, chat, sender, self.engine.effective_level(rule.cfg.level, datetime.now(UTC)))
+        alerts = [(r, self._make_alert(r, msg, chat, sender, self.engine.effective_level(r.cfg.level, when))) for r in fired]
+        if catchup:
+            for rule, _ in alerts:
+                log.info("rule %r would have fired for message %s in %s at %s", rule.name, msg.id, chat_id, msg.date)
+            return [MissedHit(msg.date, alert, rule.cfg.notifiers) for rule, alert in alerts]
+        for rule, alert in alerts:
             log.info("rule %r fired for message %s in %s", rule.name, msg.id, chat_id)
-            results = await self.dispatcher.send(alert, rule.cfg.notifiers)
-            self.alerts_sent += 1
-            self.last_alert = f"{datetime.now(self.tz):%Y-%m-%d %H:%M} {alert.title} ({_fmt_results(results)})"
-            failed = [n for n, err in results.items() if err is not None]
-            self.last_alert_short = (f"{datetime.now(self.tz):%H:%M} {alert.title}"
-                                     + (f" ⚠️ failed: {', '.join(failed)}" if failed else ""))
+            self._record_alert(alert, await self.dispatcher.send(alert, rule.cfg.notifiers))
+        self._save_state()  # so a restart never alerts on this message again
+        return []
+
+    def _record_alert(self, alert: Alert, results: dict[str, str | None]) -> None:
+        self.alerts_sent += 1
+        self.last_alert = f"{datetime.now(self.tz):%Y-%m-%d %H:%M} {alert.title} ({_fmt_results(results)})"
+        failed = [n for n, err in results.items() if err is not None]
+        self.last_alert_short = (f"{datetime.now(self.tz):%H:%M} {alert.title}"
+                                 + (f" ⚠️ failed: {', '.join(failed)}" if failed else ""))
         if self.cfg.settings.status_pin:
             asyncio.ensure_future(self._refresh_pin())
 
@@ -329,6 +379,7 @@ class Ghost:
             try:
                 await self.client(functions.updates.GetStateRequest())
                 HEALTH_FILE.touch()
+                self._save_state()  # read positions + "alive at", for catching up after downtime
                 if s.heartbeat_url and time.monotonic() - last_ping >= s.heartbeat_interval:
                     await self.http.get(s.heartbeat_url)
                     last_ping = time.monotonic()

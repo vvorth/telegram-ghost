@@ -203,6 +203,14 @@ delete or unpin the message, `/ghost pin` posts a fresh one. Turn it off with `s
 - **Updates:** Telegram pushes updates over the open connection, and Telethon reconnects and catches up. For large
   channels, Telegram sometimes delays or skips pushes, so the poller re-reads every watched chat every
   `poll_interval` seconds. Messages are deduped by id, so you never get two alerts for one message.
+- **Catching up after downtime.** The bot saves how far it has read in each watched chat to `ghost-state.json`
+  (every 30 s and after every alert). After a restart, a crash or an outage, it reads everything that arrived in
+  the meantime, up to `catchup_limit` messages per chat, and checks it against the rules **as of when each
+  message arrived**: pause, disarmed paging, `active_hours` and cooldowns apply as they would have. If anything
+  would have alerted, you get **one** summary ("Missed 3 alerts while down", with the downtime window and a line
+  per message), sent at `wake` if any of them would have paged. Nothing that was already alerted is alerted again.
+  A chat watched for the first time starts at its newest message. Missed messages are only found once the bot runs
+  again, so you still need the dead man's switch below to learn that it is down.
 - **Bot death is the real risk.** A crashed container, a revoked session, or a lost network means silence, and
   silence looks like "nothing happened". Set `heartbeat_url` to a [healthchecks.io](https://healthchecks.io)
   check (or similar) that alerts you through ntfy or Pushover when the pings stop. The container healthcheck plus

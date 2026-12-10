@@ -5,7 +5,9 @@
 settings:
   timezone: ${TZ:-UTC}
   poll_interval: 120        # seconds; safety-net polling of watched chats in case an update is lost (0 = off)
-  max_message_age: 900      # ignore messages older than this many seconds (e.g. caught up after downtime)
+  max_message_age: 900      # ignore live updates older than this many seconds (Telegram replaying old updates)
+  catchup_limit: 500        # after downtime, check up to this many missed messages per chat and send ONE
+                            # summary of what would have alerted (0 = off)
   control_prefix: /ghost    # type "/ghost help" in your Saved Messages
   # heartbeat_url: ${HEARTBEAT_URL}   # dead man's switch, e.g. healthchecks.io: alerts you if the bot dies
   heartbeat_interval: 300
