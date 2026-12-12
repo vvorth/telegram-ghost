@@ -21,6 +21,7 @@ class Alert:
     body: str
     level: Level
     url: str | None = None
+    key: str | None = None  # identifies the source message, so a page can be cancelled later
 
 
 class Notifier(ABC):
@@ -31,6 +32,10 @@ class Notifier(ABC):
 
     @abstractmethod
     async def send(self, alert: Alert) -> None: ...
+
+    async def cancel(self, key: str) -> bool:
+        """Stop a page still in progress (repeats, follow-up calls). True if anything was cancelled."""
+        return False
 
 
 class NtfyNotifier(Notifier):
@@ -76,6 +81,8 @@ class PushoverNotifier(Notifier):
         if priority == 2:  # emergency: repeats until acknowledged in the app
             data["retry"] = self.cfg.retry
             data["expire"] = self.cfg.expire
+            if alert.key:
+                data["tags"] = alert.key  # lets cancel() stop the repeats
         if alert.url:
             data["url"] = alert.url[:512]
         sound = (self.cfg.wake_sound if alert.level == "wake" else None) or self.cfg.sound
@@ -85,6 +92,13 @@ class PushoverNotifier(Notifier):
             data["device"] = self.cfg.device
         r = await self.http.post(self.API, data=data)
         r.raise_for_status()
+
+    async def cancel(self, key: str) -> bool:
+        r = await self.http.post(f"https://api.pushover.net/1/receipts/cancel_by_tag/{key}.json",
+                                 data={"token": self.cfg.app_token})
+        r.raise_for_status()
+        body = r.json()
+        return bool(body.get("canceled", body.get("status") == 1))  # "canceled" = how many pages were stopped
 
 
 class TelegramBotNotifier(Notifier):
@@ -117,6 +131,7 @@ class TwilioNotifier(Notifier):
     def __init__(self, cfg: TwilioConfig, http: httpx.AsyncClient) -> None:
         super().__init__(http)
         self.cfg = cfg
+        self._repeats: dict[str, asyncio.Task[None]] = {}
         self._background: set[asyncio.Task[None]] = set()
 
     async def _call(self, twiml: str) -> None:
@@ -145,6 +160,16 @@ class TwilioNotifier(Notifier):
             task = asyncio.create_task(self._repeat(twiml))
             self._background.add(task)
             task.add_done_callback(self._background.discard)
+            if alert.key:
+                self._repeats[alert.key] = task
+                task.add_done_callback(lambda _t, k=alert.key: self._repeats.pop(k, None))
+
+    async def cancel(self, key: str) -> bool:
+        task = self._repeats.pop(key, None)
+        if task is None or task.done():
+            return False
+        task.cancel()
+        return True
 
 
 def build_notifiers(cfg: NotifiersConfig, http: httpx.AsyncClient) -> dict[str, Notifier]:
@@ -180,6 +205,17 @@ class Dispatcher:
         names = only or list(self.notifiers)
         results = await asyncio.gather(*(self._send_one(self.notifiers[n], alert) for n in names))
         return dict(zip(names, results))
+
+    async def cancel(self, key: str) -> list[str]:
+        """Cancel the pages of one message everywhere; returns the notifiers that stopped something."""
+        async def one(n: Notifier) -> bool:
+            try:
+                return await n.cancel(key)
+            except Exception as e:  # noqa: BLE001
+                log.warning("notifier %s could not cancel %s: %s", n.name, key, describe_error(e))
+                return False
+        done = await asyncio.gather(*(one(n) for n in self.notifiers.values()))
+        return [name for name, ok in zip(self.notifiers, done) if ok]
 
     async def _send_one(self, notifier: Notifier, alert: Alert) -> str | None:
         err = None

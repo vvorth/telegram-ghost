@@ -78,6 +78,15 @@ rules:
       # exclude_users: ["@noisy_bot"]
       # exclude_topics: ["Off-topic"]
 
+  - name: untaken-incidents     # a source that edits its message as the alert is handled
+    chats: [-1002222222222]
+    level: wake
+    delay: 60                   # hold 1 min; page only if the message still matches then
+    match:
+      regex: 'Status: NEW'      # nobody took it yet
+      exclude_regex: 'Verdict: (?!none)'   # a verdict means someone is on it
+    # Once paged, editing the message so it no longer matches cancels the Pushover repeats.
+
   - name: boss-in-team-chat
     chats: [-1009876543210]
     level: notify

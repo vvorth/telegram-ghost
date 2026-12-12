@@ -9,7 +9,7 @@ import os
 import re
 import signal
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -22,6 +22,7 @@ from telethon.tl.types import Channel, ForumTopic
 from . import __version__
 from .config import Config, Level, RuleConfig, TelegramCreds
 from .catchup import MissedHit, build_summary, summary_notifiers
+from .followup import Key, Tracker, alert_key
 from .notifiers import Alert, Dispatcher, build_notifiers
 from .rules import FOREVER, CompiledRule, Engine, MessageView, parse_duration
 
@@ -98,6 +99,8 @@ class Ghost:
         self.status_msg_id: int | None = None  # the pinned live status in Saved Messages
         self.saved_cursors: dict[int, int] = {}  # last processed message per chat, from the previous run
         self.down_since: datetime | None = None  # last time the previous run was known alive
+        self.tracker = Tracker()  # delayed alerts and pages that may still be cancelled
+        self.rules_by_name: dict[str, CompiledRule] = {}
         self._load_state()
         self.watched: set[int] = set()
         self.cursors: dict[int, int] = {}
@@ -128,16 +131,19 @@ class Ghost:
         await self.client.get_dialogs()
         rules = [await self._compile(r) for r in self.cfg.rules]
         self.engine.rules = rules
+        self.rules_by_name = {r.name: r for r in rules}
+        self.tracker.forget_rules(set(self.rules_by_name))
         self.watched = set().union(*(r.chat_ids for r in rules))
         log.info("watching %d chat(s) with %d rule(s); notifiers: %s",
                  len(self.watched), len(rules), ", ".join(self.dispatcher.notifiers))
         await self._init_cursors()
 
         self.client.add_event_handler(self._on_new_message, events.NewMessage(func=lambda e: e.chat_id in self.watched))
+        self.client.add_event_handler(self._on_edit, events.MessageEdited(func=lambda e: e.chat_id in self.watched))
         prefix = re.compile(rf"^{re.escape(self.cfg.settings.control_prefix)}(\s|$)", re.IGNORECASE)
         self.client.add_event_handler(self._on_control, events.NewMessage(chats=[self.me.id], outgoing=True, pattern=prefix))
 
-        tasks = [asyncio.create_task(self._heartbeat_loop())]
+        tasks = [asyncio.create_task(self._heartbeat_loop()), asyncio.create_task(self._followup_loop())]
         if self.cfg.settings.poll_interval:
             tasks.append(asyncio.create_task(self._poll_loop()))
         if self.cfg.settings.status_pin:
@@ -161,6 +167,7 @@ class Ghost:
             self.status_msg_id = state.get("status_msg_id")
             self.saved_cursors = {int(k): int(v) for k, v in (state.get("cursors") or {}).items()}
             self.down_since = datetime.fromisoformat(state["alive_at"]) if state.get("alive_at") else None
+            self.tracker.restore(state)
         except FileNotFoundError:
             return
         except Exception as e:  # noqa: BLE001
@@ -177,6 +184,7 @@ class Ghost:
                 "status_msg_id": self.status_msg_id,
                 "cursors": {str(k): v for k, v in {**self.saved_cursors, **self.cursors}.items()},
                 "alive_at": datetime.now(UTC).isoformat(),
+                **self.tracker.snapshot(),
             }))
             tmp.replace(self.state_path)
         except OSError as e:
@@ -301,19 +309,20 @@ class Ghost:
         chat_id = msg.chat_id
         if msg.id > self.cursors.get(chat_id, 0):
             self.cursors[chat_id] = msg.id
-        view = MessageView(
-            chat_id=chat_id,
-            msg_id=msg.id,
-            text=msg.raw_text or "",
-            sender_id=msg.sender_id,
-            date=msg.date,
-            outgoing=bool(msg.out),
-            mentioned=bool(msg.mentioned),
-            grouped_id=msg.grouped_id,
-            topic_id=topic_of(msg) if chat_id in self.forums else None,
-        )
         when = msg.date if catchup else datetime.now(UTC)
-        fired = self.engine.evaluate(view, when)
+        fired = self.engine.evaluate(self._view(msg), when)
+        if not fired:
+            return []
+        now = datetime.now(UTC)
+        delayed = [r for r in fired if r.cfg.delay and when + timedelta(seconds=r.cfg.delay) > now]
+        for rule in delayed:  # alert later, and only if nobody has taken it by then
+            due = when + timedelta(seconds=rule.cfg.delay)
+            self.tracker.hold((chat_id, msg.id, rule.name), when, due)
+            log.info("rule %r fired for message %s in %s; holding until %s", rule.name, msg.id, chat_id,
+                     due.astimezone(self.tz).strftime("%H:%M:%S"))
+        if delayed:
+            self._save_state()
+        fired = [r for r in fired if r not in delayed]
         if not fired:
             return []
         chat = await msg.get_chat()
@@ -325,9 +334,131 @@ class Ghost:
             return [MissedHit(msg.date, alert, rule.cfg.notifiers) for rule, alert in alerts]
         for rule, alert in alerts:
             log.info("rule %r fired for message %s in %s", rule.name, msg.id, chat_id)
-            self._record_alert(alert, await self.dispatcher.send(alert, rule.cfg.notifiers))
+            await self._deliver(rule, msg, alert)
         self._save_state()  # so a restart never alerts on this message again
         return []
+
+    def _view(self, msg: Message) -> MessageView:
+        return MessageView(
+            chat_id=msg.chat_id,
+            msg_id=msg.id,
+            text=msg.raw_text or "",
+            sender_id=msg.sender_id,
+            date=msg.date,
+            outgoing=bool(msg.out),
+            mentioned=bool(msg.mentioned),
+            grouped_id=msg.grouped_id,
+            topic_id=topic_of(msg) if msg.chat_id in self.forums else None,
+        )
+
+    async def _deliver(self, rule: CompiledRule, msg: Message, alert: Alert) -> None:
+        self._record_alert(alert, await self.dispatcher.send(alert, rule.cfg.notifiers))
+        if alert.level == "wake" and alert.key:  # keep watching while the page may still repeat
+            self.tracker.page((msg.chat_id, msg.id, rule.name), datetime.now(UTC) + timedelta(seconds=self._page_span()))
+
+    def _page_span(self) -> int:
+        """How long a page can keep repeating after it is sent."""
+        n = self.cfg.notifiers
+        span = n.pushover.expire if n.pushover and n.pushover.wake_priority == 2 else 0
+        if n.twilio:
+            span = max(span, n.twilio.calls * n.twilio.gap_seconds)
+        return span + 60
+
+    # ---------------------------------------------------------------- follow-up: delayed alerts and live pages
+
+    async def _on_edit(self, event: events.MessageEdited.Event) -> None:
+        """Fast path: an edit that makes the message stop matching cancels its held alert
+        or live page right away. (Edits can be lost; the follow-up loop re-reads anyway.)"""
+        msg = event.message
+        held, paged = self.tracker.of_message(msg.chat_id, msg.id)
+        if held or paged:
+            await self._recheck(held, paged, {(msg.chat_id, msg.id): msg})
+
+    async def _followup_loop(self) -> None:
+        last_page_check = 0.0
+        while True:
+            await asyncio.sleep(5)
+            try:
+                now = datetime.now(UTC)
+                due = self.tracker.due(now)
+                if due:
+                    await self._fire_held(due)
+                if self.tracker.paged and time.monotonic() - last_page_check >= 30:
+                    last_page_check = time.monotonic()
+                    self.tracker.expire_pages(now)
+                    paged = list(self.tracker.paged)
+                    await self._recheck([], paged, await self._fetch(paged))
+            except FloodWaitError as e:
+                log.warning("flood wait %ss in follow-up", e.seconds)
+                await asyncio.sleep(e.seconds)
+            except Exception:  # noqa: BLE001
+                log.exception("follow-up failed")
+
+    async def _fetch(self, keys: list[Key]) -> dict[tuple[int, int], Message | None]:
+        """Current version of the messages behind keys (None = deleted), one request per chat."""
+        by_chat: dict[int, set[int]] = {}
+        for c, m, _ in keys:
+            by_chat.setdefault(c, set()).add(m)
+        out: dict[tuple[int, int], Message | None] = {}
+        for c, ids in by_chat.items():
+            ordered = sorted(ids)
+            for mid, m in zip(ordered, await self.client.get_messages(c, ids=ordered)):
+                out[(c, mid)] = m
+        return out
+
+    def _still_matches(self, key: Key, msg: Message | None) -> bool:
+        rule = self.rules_by_name.get(key[2])
+        return rule is not None and msg is not None and rule.matches(self._view(msg))
+
+    def _drop_held(self, key: Key, why: str) -> None:
+        fired_at = self.tracker.release(key)
+        rule = self.rules_by_name.get(key[2])
+        if rule and fired_at and rule.last_fired == fired_at:
+            rule.last_fired = None  # an alert that never went out doesn't start a cooldown
+        log.info("held alert of rule %r for message %s in %s dropped: %s", key[2], key[1], key[0], why)
+
+    async def _recheck(self, held: list[Key], paged: list[Key], msgs: dict[tuple[int, int], Message | None]) -> None:
+        changed = False
+        for key in held:
+            if key in self.tracker.held and not self._still_matches(key, msgs.get(key[:2])):
+                self._drop_held(key, "the message changed or was deleted")
+                changed = True
+        for cm in {k[:2] for k in paged}:
+            keys = [k for k in self.tracker.paged if k[:2] == cm]
+            if not keys or any(self._still_matches(k, msgs.get(cm)) for k in keys):
+                continue
+            for k in keys:
+                del self.tracker.paged[k]
+            stopped = await self.dispatcher.cancel(alert_key(*cm))
+            log.info("message %s in %s changed; page cancelled%s", cm[1], cm[0],
+                     f" ({', '.join(stopped)})" if stopped else " (nothing was still repeating)")
+            changed = True
+        if changed:
+            self._save_state()
+            if self.cfg.settings.status_pin:
+                asyncio.ensure_future(self._refresh_pin())
+
+    async def _fire_held(self, keys: list[Key]) -> None:
+        msgs = await self._fetch(keys)
+        for key in keys:
+            if key not in self.tracker.held:
+                continue
+            msg = msgs.get(key[:2])
+            if not self._still_matches(key, msg):
+                self._drop_held(key, "the message changed or was deleted")
+                continue
+            assert msg is not None
+            self.tracker.release(key)
+            now = datetime.now(UTC)
+            if self.engine.paused_until and now < self.engine.paused_until:
+                log.info("held alert of rule %r for message %s dropped: paused", key[2], key[1])
+                continue
+            rule = self.rules_by_name[key[2]]
+            alert = self._make_alert(rule, msg, await msg.get_chat(), await msg.get_sender(),
+                                     self.engine.effective_level(rule.cfg.level, now))
+            log.info("rule %r: message %s in %s unchanged after %ss; alerting", rule.name, key[1], key[0], rule.cfg.delay)
+            await self._deliver(rule, msg, alert)
+        self._save_state()
 
     def _record_alert(self, alert: Alert, results: dict[str, str | None]) -> None:
         self.alerts_sent += 1
@@ -350,7 +481,8 @@ class Ghost:
         body = f"{sender_name}: {text}" if sender_name and sender_name != chat_name else text
         if level != rule.cfg.level:
             body = f"[paging disarmed: would have paged]\n{body}"
-        return Alert(title=f"{rule.name} · {where}", body=body, level=level, url=message_link(chat, msg.id))
+        return Alert(title=f"{rule.name} · {where}", body=body, level=level, url=message_link(chat, msg.id),
+                     key=alert_key(msg.chat_id, msg.id))
 
     # ---------------------------------------------------------------- background loops
 
@@ -403,7 +535,9 @@ class Ghost:
         return "\n".join([
             f"👻 telegram-ghost · {head}",
             f"watching {len(self.watched)} chats · {len(e.rules)} rules · {', '.join(self.dispatcher.notifiers)}",
-            f"alerts: {self.alerts_sent} · last: {self.last_alert_short or '-'}",
+            f"alerts: {self.alerts_sent} · last: {self.last_alert_short or '-'}"
+            + (f" · holding {len(self.tracker.held)}" if self.tracker.held else "")
+            + (f" · paging {len({k[:2] for k in self.tracker.paged})}" if self.tracker.paged else ""),
             f"updated {now.astimezone(self.tz):%Y-%m-%d %H:%M %Z}"
             + ("" if stopped else f" (refreshes every {self.cfg.settings.status_interval // 60 or 1} min; older = bot is down)"),
             f"{p} arm · {p} disarm 8h · {p} pause 1h · {p} resume · {p} help",
@@ -470,6 +604,7 @@ class Ghost:
                 "paging: armed" if self.engine.paging_armed(now)
                 else f"paging: DISARMED {self._until(self.engine.disarmed_until)} (wake alerts sent as notify)",
                 f"alerts sent: {self.alerts_sent}",
+                f"held (delayed) alerts: {len(self.tracker.held)}, live pages watched: {len(self.tracker.paged)}",
                 f"last alert: {self.last_alert or '-'}",
             ])
         if cmd == "pause":

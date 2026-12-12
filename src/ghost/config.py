@@ -138,6 +138,7 @@ class RuleConfig(_Strict):
     level: Level = "notify"
     notifiers: list[str] | None = None  # default: every configured notifier
     cooldown: int = Field(0, ge=0)  # seconds between alerts of this rule
+    delay: int = Field(0, ge=0, le=86400)  # hold the alert N seconds; send only if the message then still matches
     active_hours: str | None = None  # e.g. "22:00-08:00" in settings.timezone
 
     @field_validator("active_hours")

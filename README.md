@@ -91,12 +91,49 @@ rules:
     active_hours: "22:00-08:00"  # optional, in settings.timezone
     cooldown: 300
     notifiers: [pushover, twilio]  # default: all configured
+    delay: 60                    # optional: hold the alert, send only if the message still matches then
 ```
 
 Conditions are ANDed. A rule without conditions matches **every** message in its chats, which in a forum group
 means every topic. To watch a single topic of a group with topics, set `match.topics`; `ghost list-topics <chat>`
 prints the ids and titles, and the id is also the number after the group in a topic link (`t.me/c/<group>/<topic>`).
 To combine rules with OR, add more rules.
+
+## Delayed alerts: don't page if someone already took it
+
+Some sources post an alert and then **edit the same message** as it is handled: a status line changes from
+"new" to "in progress", a verdict appears, it gets resolved. If you are awake and take it yourself, you don't
+want to be paged. Give the rule a `delay` and make its `match` describe an alert *nobody has taken yet*:
+
+```yaml
+- name: new-incidents
+  chats: [-1001111111111]
+  level: wake
+  delay: 60                          # wait a minute before paging
+  match:
+    regex: 'Status: NEW'             # still untouched...
+    exclude_regex: 'Verdict: (?!none)'  # ...and no verdict set
+```
+
+How it works:
+
+- When the rule fires, the alert is **held** for `delay` seconds.
+- An edit that makes the message stop matching (status changed, verdict set, resolved, deleted) drops the held
+  alert at once. Edits that keep it matching (e.g. an automatic "assignee changed" history line) don't.
+- When the delay is up, the bot reads the message again (one request per chat) and pages only if it still matches.
+  This catches edits Telegram never delivered. The page shows the message as it is at that moment.
+- A cancelled held alert doesn't start the rule's `cooldown`. Pause and disarm are checked again when the delay is up.
+- Held alerts are saved in `ghost-state.json` and survive restarts. After downtime, messages that were edited
+  in the meantime so that they no longer match aren't in the catch-up summary.
+
+**Stopping a page that already went out:** for every `wake` alert (with or without `delay`), the bot keeps
+watching the message while the page can still repeat: Pushover's `expire`, or the Twilio follow-up calls. It reacts
+to edits and re-reads every 30 s. As soon as the message stops matching, it cancels the Pushover emergency repeats
+(emergency pages are tagged per message) and any Twilio call not yet placed. Taking the alert in your tool silences
+your phone.
+
+Tip: test `match` against the edited versions of a real message with `ghost check-config` and a few `regex`
+experiments before relying on it. Watch the log: it says why each held alert was sent or dropped.
 
 ## Waking up through Android Do Not Disturb
 

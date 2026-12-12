@@ -57,3 +57,28 @@ def test_twilio_skips_notify_level():
                    {"twilio": {"account_sid": "s", "auth_token": "t", "from_number": "+1", "to_number": "+2"}},
                    Alert("t", "b", "notify"))
     assert res == {"twilio": None}
+
+
+def test_pushover_pages_are_tagged_and_cancellable():
+    reqs = []
+
+    def handler(req: httpx.Request):
+        reqs.append(req)
+        if "cancel_by_tag" in req.url.path:
+            return httpx.Response(200, json={"status": 1, "canceled": 1})
+        return httpx.Response(200, json={"status": 1, "receipt": "r"})
+
+    cfg = {"pushover": {"app_token": "a", "user_key": "u"}, "ntfy": {"topic": "t"}}
+
+    async def go():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            d = Dispatcher(build_notifiers(NotifiersConfig.model_validate(cfg), http))
+            await d.send(Alert("t", "b", "wake", key="ghost_-100_5"))
+            return await d.cancel("ghost_-100_5")
+
+    assert asyncio.run(go()) == ["pushover"]  # ntfy has nothing to cancel
+    sent = parse_qs(next(r for r in reqs if r.url.path == "/1/messages.json").content.decode())
+    assert sent["tags"] == ["ghost_-100_5"]
+    cancel = reqs[-1]
+    assert cancel.url.path == "/1/receipts/cancel_by_tag/ghost_-100_5.json"
+    assert parse_qs(cancel.content.decode()) == {"token": ["a"]}
